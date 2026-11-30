@@ -1,7 +1,6 @@
 """航线预警领域服务：风险评估、升级与趋势分析联动。"""
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Any
 
 from app.services.base import BaseModuleService
@@ -17,6 +16,71 @@ class RouteAlertService(BaseModuleService):
     STATUS_ORDER = ["草稿", "待确认", "已发布", "已解除"]
     ACTION_RULES = {"确认发布": "已发布", "升级预警": "已发布", "解除预警": "已解除"}
     NEGATIVE_ACTIONS = []
+    LEVEL_ORDER = ["绿色", "黄色", "橙色", "红色"]
+
+    def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
+        if action == "升级预警":
+            return self._escalate_one_level(entry_id)
+        if action == "解除预警":
+            return self._cancel_alert(entry_id)
+        entry, message = super().run_action(entry_id, action)
+        if entry is not None and action == "确认发布":
+            entry["处置状态"] = "已发布"
+        return entry, message
+
+    def _notification_service(self) -> Any:
+        from app.services.notification import NotificationService
+        return NotificationService()
+
+    def _escalate_one_level(self, entry_id: int) -> tuple[dict[str, Any] | None, str]:
+        """升级预警：每次只升一档，通告与真实升档相符。
+
+        升档传输中断后重试：上一轮升级送达回执仍待签派确认时，
+        视为同一操作的重试，不重复升档、不多发系统通知。
+        """
+        alert = self.get_entry(entry_id)
+        if alert is None:
+            return None, f"{self.ENTITY} {entry_id} 不存在或已归档"
+        notif_svc = self._notification_service()
+        receipt = notif_svc.find_unsettled_escalation_receipt(entry_id)
+        if receipt is not None:
+            return alert, (
+                f"升级送达回执通告#{receipt['id']}已送达、待签派确认，"
+                "重试不重复升档、不多发通告"
+            )
+        current = str(alert.get("预警等级", ""))
+        if current not in self.LEVEL_ORDER:
+            return None, f"{self.ENTITY} {entry_id} 当前等级「{current}」无法识别，不能升级"
+        if current == self.LEVEL_ORDER[-1]:
+            return None, f"{self.ENTITY} {entry_id} 已是最高等级{current}，不能继续升级"
+        new_level = self.LEVEL_ORDER[self.LEVEL_ORDER.index(current) + 1]
+        alert["预警等级"] = new_level
+        alert["status"] = "已发布"
+        alert["处置状态"] = "已发布"
+        alert["pending"] = True
+        alert["备注说明"] = f"原等级{current}升级为{new_level};{alert.get('备注说明', '')}"
+        notice = notif_svc.publish_escalation_receipt(alert, current, new_level)
+        return alert, f"{self.ENTITY}已升级预警：{current}→{new_level}，送达回执通告#{notice['id']}"
+
+    def _cancel_alert(self, entry_id: int) -> tuple[dict[str, Any] | None, str]:
+        """解除预警：办结已发渠道的撤销并回写结果。
+
+        已受理的签派确认与解除冲突时，确认回执按提前终止办结；
+        只处理本预警单当轮航段联动的通告。
+        """
+        alert = self.get_entry(entry_id)
+        if alert is None:
+            return None, f"{self.ENTITY} {entry_id} 不存在或已归档"
+        alert["status"] = "已解除"
+        alert["处置状态"] = "已解除"
+        alert["pending"] = False
+        result = self._notification_service().revoke_for_route_alert(entry_id)
+        message = f"{self.ENTITY}已解除预警"
+        if result["revoked"]:
+            message += f"，办结{result['revoked']}条已发渠道撤销"
+            if result["terminated"]:
+                message += f"（{result['terminated']}条已受理签派确认提前终止）"
+        return alert, message
 
     def assess_route_risk(
         self, route_id: str, observations: list[dict[str, Any]] | None = None
@@ -75,33 +139,25 @@ class RouteAlertService(BaseModuleService):
         }
 
     def escalate_alert_level(self, alert_id: int, new_level: str) -> dict[str, Any] | None:
-        """升级已有预警等级。"""
+        """升级已有预警等级（跨模块接口按指定等级升档），同步签发升级送达回执。"""
         alert = self.get_entry(alert_id)
         if alert is None:
             return None
-        current = alert.get("预警等级", "")
+        current = str(alert.get("预警等级", ""))
         if current == new_level:
             return {"id": alert_id, "old_level": current, "new_level": new_level, "changed": False}
         alert["预警等级"] = new_level
+        alert["status"] = "已发布"
+        alert["处置状态"] = "已发布"
         alert["备注说明"] = f"原等级{current}升级为{new_level};{alert.get('备注说明','')}"
-        # 同步触发通知
-        notif_rows = store.rows("notification")
-        next_id = max((int(r.get("id", 0)) for r in notif_rows), default=0) + 1
-        notif_rows.append({
-            "id": next_id,
-            "预警内容": f"航线{alert.get('航线编号','')}预警等级由{current}升级为{new_level}",
-            "发布范围": "签派中心",
-            "发布渠道": "系统通知",
-            "发布时间": datetime.now().strftime("%Y-%m-%d %H:%M"),
-            "接收确认": "待确认",
-            "撤销条件": "预警解除后撤销",
-            "发布状态": "已发布",
-            "备注说明": f"升级联动(route_alert#{alert_id})",
-            "status": "已发布",
-            "pending": False,
-            "abnormal": True,
-        })
-        return {"id": alert_id, "old_level": current, "new_level": new_level, "changed": True}
+        notice = self._notification_service().publish_escalation_receipt(alert, current, new_level)
+        return {
+            "id": alert_id,
+            "old_level": current,
+            "new_level": new_level,
+            "changed": True,
+            "notice_id": notice["id"],
+        }
 
     def batch_risk_assessment(self, route_ids: list[str]) -> list[dict[str, Any]]:
         """对多条航线执行批量风险评估，返回风险排序结果。"""
